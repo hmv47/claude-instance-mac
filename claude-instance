@@ -1,0 +1,603 @@
+#!/usr/bin/env bash
+# claude-instance: make, list, edit and delete extra Claude Code instances.
+#
+# An instance NAME is a config folder ~/.claude-NAME with its own account,
+# started with the command `claude-NAME` (a small launcher in ~/.local/bin). The
+# account is either a long-lived token from `claude setup-token` (stored in the
+# instance, about a year, model use only) or a normal `claude-NAME auth login`. History,
+# memory, CLAUDE.md, settings.json and the like are symlinks into ~/.claude, so
+# every instance sees the same conversations. Your own skills in ~/.claude/skills
+# are linked in each time an instance starts (the claude.ai-synced ones never
+# are). The main `claude` (~/.claude) is never changed.
+#
+# New instances are isolated from claude.ai: no claude.ai connectors, no
+# artifacts tools, no skills or plugins synced from the claude.ai account or org,
+# no cloud scheduled tasks or design sync, no Claude in Chrome and no Remote
+# Control. The only MCP servers they load are ones you add yourself
+# (claude-NAME mcp add ...). The launcher refuses to start
+# if the instance's env file is missing, so a broken instance fails closed.
+#
+# Run with no arguments for usage.
+
+set -euo pipefail
+
+MAIN="$HOME/.claude"
+BIN_DIR="$HOME/.local/bin"
+CLAUDE_BIN="$BIN_DIR/claude"
+SELF="~/claude-instance"
+
+# Shared with ~/.claude through symlinks. Folders are created in ~/.claude if
+# missing; files are linked only if they exist there.
+SHARED_DIRS=(projects file-history tasks plans agents commands output-styles)
+SHARED_FILES=(CLAUDE.md settings.json history.jsonl keybindings.json)
+
+ENV_FILE=instance.env                 # KEY=value lines the launcher exports
+SETTINGS_FILE=instance-settings.json  # settings the launcher passes with --settings
+TOKEN_FILE=oauth-token                # setup-token token the launcher exports, if any
+
+# What isolation sets. Connectors, artifacts and Chrome are blocked twice
+# (environment and settings) so one layer still holds if the other is overridden.
+#   disableClaudeAiConnectors  claude.ai connectors (Gmail, Atlassian, Docs, ...)
+#   enableArtifact             claude.ai artifacts tools
+#   syncClaudeAiSkills         skills synced from the claude.ai account
+#   syncClaudeAiPlugins        plugins the claude.ai org provides (and their MCP servers)
+#   disableRemoteControl       driving this session from claude.ai
+#   deny RemoteTrigger         cloud scheduled tasks, which run with the account's connectors
+#   deny DesignSync            design projects stored in the claude.ai org
+ISOLATE_ENV=(
+  ENABLE_CLAUDEAI_MCP_SERVERS=false   # claude.ai connectors
+  CLAUDE_CODE_DISABLE_ARTIFACT=1      # claude.ai artifacts tools
+  CLAUDE_CODE_ENABLE_CFC=0            # Claude in Chrome
+)
+ISOLATE_SETTINGS='{
+  "disableClaudeAiConnectors": true,
+  "enableArtifact": false,
+  "syncClaudeAiSkills": false,
+  "syncClaudeAiPlugins": false,
+  "disableRemoteControl": true,
+  "permissions": {"deny": ["RemoteTrigger", "DesignSync"]}
+}'
+
+die() { printf 'claude-instance: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+usage() {
+  cat <<EOF
+Usage:
+  $SELF list
+      Show every instance with its account, sign-in end and claude.ai isolation.
+  $SELF create NAME [--token [--no-verify]] [--allow-claudeai]
+      Make ~/.claude-NAME and the command claude-NAME. Isolated from claude.ai
+      unless --allow-claudeai is given. With --token, paste a token from
+      'claude setup-token'; otherwise log in afterwards: claude-NAME auth login
+  $SELF edit NAME [--token [--no-verify] | --no-token] [--isolate on|off]
+                  [--rename NEW] [--relink]
+      Change an instance. --token sets or replaces its token (checked with one
+      tiny request unless --no-verify); --no-token removes it. With no options,
+      open its env file in \$EDITOR. Every edit also rewrites the launcher and
+      repairs the shared links.
+  $SELF delete NAME [-y]
+      Log the instance out, then remove ~/.claude-NAME and claude-NAME.
+      Shared history in ~/.claude is kept. -y skips the confirmation.
+
+Tokens are read from the terminal (hidden) or from stdin, never from the
+command line. Make one with: claude setup-token (or claude-NAME setup-token),
+signed in to claude.ai in the browser as the account for that instance.
+
+NAME: lowercase letters, digits and dashes, e.g. h2 or work-a.
+Don't open the same conversation in two instances at once: both write to it.
+EOF
+}
+
+check_name() {
+  [[ ${1-} =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] ||
+    die "bad name '${1-}': use lowercase letters, digits and dashes, e.g. h2"
+}
+dir_of() { printf '%s/.claude-%s' "$HOME" "$1"; }
+launcher_of() { printf '%s/claude-%s' "$BIN_DIR" "$1"; }
+is_managed() { [ -f "$(dir_of "$1")/$ENV_FILE" ]; }
+need_managed() {
+  check_name "$1"
+  is_managed "$1" || die "no instance '$1' (see: $SELF list)"
+}
+
+# PIDs of processes running with this config folder (claude itself, its shells).
+pids_using() {
+  local dir=$1 p pids=()
+  for p in /proc/[0-9]*; do
+    [ "${p#/proc/}" = "$$" ] && continue
+    if tr '\0' '\n' 2>/dev/null <"$p/environ" | grep -qxF "CLAUDE_CONFIG_DIR=$dir"; then
+      pids+=("${p#/proc/}")
+    fi
+  done
+  printf '%s' "${pids[*]-}"
+}
+need_unused() {
+  local pids; pids=$(pids_using "$(dir_of "$1")")
+  [ -z "$pids" ] || die "instance '$1' is in use (PID $pids); quit those Claude sessions first"
+}
+
+link_one() {
+  local dir=$1 item=$2
+  if [ -L "$dir/$item" ]; then
+    [ "$(readlink "$dir/$item")" = "$MAIN/$item" ] ||
+      say "warning: $dir/$item links somewhere other than $MAIN/$item; left as is"
+  elif [ -e "$dir/$item" ]; then
+    say "warning: $dir/$item is a separate copy, not shared with ~/.claude." \
+        "Merge or remove it, then run: $SELF edit ${dir##*/.claude-} --relink"
+  else
+    ln -s "$MAIN/$item" "$dir/$item"
+  fi
+}
+link_shared() {
+  local dir=$1 item
+  for item in "${SHARED_DIRS[@]}"; do
+    mkdir -p "$MAIN/$item"
+    link_one "$dir" "$item"
+  done
+  for item in "${SHARED_FILES[@]}"; do
+    if [ -e "$MAIN/$item" ]; then link_one "$dir" "$item"; fi
+  done
+}
+# Shared items that are not (or no longer) symlinks to ~/.claude.
+link_problems() {
+  local dir=$1 item out=()
+  for item in "${SHARED_DIRS[@]}" "${SHARED_FILES[@]}"; do
+    [ -e "$MAIN/$item" ] || continue
+    [ "$(readlink "$dir/$item" 2>/dev/null)" = "$MAIN/$item" ] || out+=("$item")
+  done
+  printf '%s' "${out[*]-}"
+}
+
+# A fresh .claude.json that skips the first-run screens: onboarding done, and
+# the folders you already trust in the main instance are trusted here too.
+# Nothing else is copied (no MCP servers, no account data).
+seed_config() {
+  python3 -I - "$HOME/.claude.json" "$1/.claude.json" <<'EOF'
+import json, os, sys
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    with open(src) as f:
+        m = json.load(f)
+except Exception:
+    m = {}
+keep = ["hasCompletedOnboarding", "lastOnboardingVersion", "lastReleaseNotesSeen",
+        "installMethod", "autoUpdates", "autoUpdatesProtectedForNative"]
+n = {k: m[k] for k in keep if k in m}
+n["projects"] = {p: {"allowedTools": [], "mcpServers": {}, "hasTrustDialogAccepted": True}
+                 for p, v in (m.get("projects") or {}).items()
+                 if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(n, f, indent=2)
+    f.write("\n")
+EOF
+}
+
+write_env_header() {
+  cat >"$1/$ENV_FILE" <<EOF
+# Environment for this instance's launcher: KEY=value lines here are exported
+# before Claude Code starts. Lines for claude.ai isolation are rewritten by
+# "$SELF edit NAME --isolate on|off"; other lines you add are kept.
+EOF
+  chmod 600 "$1/$ENV_FILE"
+}
+
+# Turn isolation on or off in both the env file and the settings file. Other
+# keys in either file are left alone.
+set_isolation() {
+  local dir=$1 mode=$2 kv tmp keys=()
+  for kv in "${ISOLATE_ENV[@]}"; do keys+=("${kv%%=*}"); done
+  tmp=$(mktemp "$dir/.env.XXXXXX")
+  grep -vE "^($(IFS='|'; printf '%s' "${keys[*]}"))=" "$dir/$ENV_FILE" >"$tmp" || true
+  [ "$mode" = on ] && printf '%s\n' "${ISOLATE_ENV[@]}" >>"$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$dir/$ENV_FILE"
+  python3 -I - "$dir/$SETTINGS_FILE" "$mode" "$ISOLATE_SETTINGS" <<'EOF'
+import json, os, sys
+path, mode, iso = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+try:
+    with open(path) as f:
+        s = json.load(f)
+except FileNotFoundError:
+    s = {}
+
+def apply(s, iso, on):
+    # Objects merge key by key, lists by entry (e.g. one deny rule), the rest by value.
+    for k, v in iso.items():
+        cur = s.get(k)
+        if isinstance(v, dict):
+            sub = cur if isinstance(cur, dict) else {}
+            apply(sub, v, on)
+            new = sub
+        elif isinstance(v, list):
+            cur = cur if isinstance(cur, list) else []
+            new = cur + [x for x in v if x not in cur] if on else [x for x in cur if x not in v]
+        else:
+            new = v if on else None
+        if new in (None, {}, []):
+            s.pop(k, None)
+        else:
+            s[k] = new
+
+apply(s, iso, mode == "on")
+if s:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+elif os.path.exists(path):
+    os.remove(path)
+EOF
+}
+
+# isolated / off / partial (some blocks set, some not).
+isolation_state() {
+  local dir=$1 kv have=0 total=0
+  for kv in "${ISOLATE_ENV[@]}"; do
+    total=$((total + 1))
+    if grep -qxF "$kv" "$dir/$ENV_FILE"; then have=$((have + 1)); fi
+  done
+  local s
+  s=$(python3 -I - "$dir/$SETTINGS_FILE" "$ISOLATE_SETTINGS" <<'EOF'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        s = json.load(f)
+except Exception:
+    s = {}
+iso = json.loads(sys.argv[2])
+
+def count(s, iso):
+    # (number of isolation entries, how many of them are in place)
+    total = have = 0
+    for k, v in iso.items():
+        cur = s.get(k) if isinstance(s, dict) else None
+        if isinstance(v, dict):
+            t, h = count(cur if isinstance(cur, dict) else {}, v)
+            total += t
+            have += h
+        elif isinstance(v, list):
+            total += len(v)
+            have += sum(1 for x in v if isinstance(cur, list) and x in cur)
+        else:
+            total += 1
+            have += cur == v
+    return total, have
+
+print(*count(s, iso))
+EOF
+)
+  total=$((total + ${s% *})); have=$((have + ${s#* }))
+  if [ "$have" -eq "$total" ]; then say isolated
+  elif [ "$have" -eq 0 ]; then say off
+  else say partial; fi
+}
+
+write_launcher() {
+  local name=$1 f
+  f=$(launcher_of "$name")
+  mkdir -p "$BIN_DIR"
+  sed -e "s|__NAME__|$name|g" -e "s|__SELF__|$SELF|g" \
+      -e "s|__ENV__|$ENV_FILE|g" -e "s|__SETTINGS__|$SETTINGS_FILE|g" \
+      -e "s|__TOKEN__|$TOKEN_FILE|g" >"$f.tmp" <<'EOF'
+#!/usr/bin/env bash
+# Claude Code instance "__NAME__" (config folder ~/.claude-__NAME__).
+# Generated by __SELF__; change it with: __SELF__ edit __NAME__
+export CLAUDE_CONFIG_DIR="$HOME/.claude-__NAME__"
+if [ ! -f "$CLAUDE_CONFIG_DIR/__ENV__" ]; then
+  echo "claude-__NAME__: $CLAUDE_CONFIG_DIR/__ENV__ is missing, not starting (see: __SELF__ list)" >&2
+  exit 1
+fi
+# Never use a token inherited from another instance's shell.
+unset CLAUDE_CODE_OAUTH_TOKEN
+set -a
+. "$CLAUDE_CONFIG_DIR/__ENV__"
+set +a
+# The account: this instance's setup-token token if it has one, otherwise the
+# login stored by `claude-__NAME__ auth login`.
+if [ -s "$CLAUDE_CONFIG_DIR/__TOKEN__" ]; then
+  CLAUDE_CODE_OAUTH_TOKEN=$(cat "$CLAUDE_CONFIG_DIR/__TOKEN__")
+  export CLAUDE_CODE_OAUTH_TOKEN
+fi
+# Link in your own skills from ~/.claude/skills, never the claude.ai-synced
+# folder, and drop links to skills that are gone.
+if [ ! -L "$CLAUDE_CONFIG_DIR/skills" ] && mkdir -p "$CLAUDE_CONFIG_DIR/skills" 2>/dev/null; then
+  for s in "$HOME"/.claude/skills/*; do
+    n=${s##*/}
+    [ -d "$s" ] && [ "$n" != synced ] || continue
+    [ -e "$CLAUDE_CONFIG_DIR/skills/$n" ] || ln -s "$s" "$CLAUDE_CONFIG_DIR/skills/$n" 2>/dev/null
+  done
+  for l in "$CLAUDE_CONFIG_DIR"/skills/*; do
+    if [ -L "$l" ] && [ ! -e "$l" ]; then rm -f -- "${l:?}"; fi
+  done
+fi
+if [ -f "$CLAUDE_CONFIG_DIR/__SETTINGS__" ]; then
+  exec "$HOME/.local/bin/claude" --settings "$CLAUDE_CONFIG_DIR/__SETTINGS__" "$@"
+fi
+exec "$HOME/.local/bin/claude" "$@"
+EOF
+  chmod 755 "$f.tmp"
+  mv "$f.tmp" "$f"
+}
+
+# Remove an instance folder: its symlinks first (so nothing in ~/.claude can be
+# touched), then the rest.
+remove_dir() {
+  local dir=$1
+  case $dir in
+    "$HOME"/.claude-[a-z0-9]*) ;;
+    *) die "refusing to remove $dir" ;;
+  esac
+  [ "$dir" != "$MAIN" ] || die "refusing to remove $MAIN"
+  find "$dir" -mindepth 1 -maxdepth 1 -type l -delete
+  rm -rf --one-file-system -- "${dir:?}"
+}
+
+# Stored-login status. Any token in this script's own environment (e.g. when run
+# from inside an instance) is ignored.
+auth_text() {  # $1: config folder, or empty for the main instance
+  if [ -z "$1" ]; then
+    env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_OAUTH_TOKEN "$CLAUDE_BIN" auth status --text 2>&1 || true
+  else
+    env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$1" "$CLAUDE_BIN" auth status --text 2>&1 || true
+  fi
+}
+is_logged_in() {
+  env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$1" "$CLAUDE_BIN" auth status --text >/dev/null 2>&1
+}
+has_token() { [ -s "$(dir_of "$1")/$TOKEN_FILE" ]; }
+
+# Read a setup-token token (hidden when typed) and store it in the instance.
+# Unless $2 is 0, check it with one tiny request through the launcher; if that
+# fails, the previous token (or none) is put back.
+set_token() {
+  local name=$1 verify=$2 dir tok tmp out prev
+  dir=$(dir_of "$name")
+  prev="${dir:?}/.$TOKEN_FILE.prev"
+  if [ -t 0 ]; then
+    printf "Paste the token from 'claude setup-token' for this instance's account (hidden): " >&2
+    IFS= read -rs tok || true
+    printf '\n' >&2
+  else
+    IFS= read -r tok || true
+  fi
+  tok=${tok//[[:space:]]/}
+  [[ $tok =~ ^sk-ant-[A-Za-z0-9_-]{20,}$ ]] ||
+    die "that doesn't look like a Claude token (sk-ant-...); nothing changed"
+  if [ -e "$dir/$TOKEN_FILE" ]; then cp -p "$dir/$TOKEN_FILE" "$prev"; fi
+  tmp=$(mktemp "$dir/.$TOKEN_FILE.XXXXXX")
+  printf '%s\n' "$tok" >"$tmp"
+  mv "$tmp" "$dir/$TOKEN_FILE"
+  if [ "$verify" != 0 ]; then
+    say "Checking the token with one tiny request..."
+    if ! out=$(cd "$HOME" && timeout 180 "$(launcher_of "$name")" -p "Reply with just: OK" \
+                 --model haiku --max-turns 1 --no-session-persistence </dev/null 2>&1); then
+      if [ -e "$prev" ]; then mv "$prev" "$dir/$TOKEN_FILE"
+      else rm -f -- "${dir:?}/${TOKEN_FILE:?}"; fi
+      die "the token didn't work, so it wasn't kept: $(printf '%s' "$out" | head -c 300)"
+    fi
+    say "Token works."
+  fi
+  rm -f -- "${prev:?}"
+}
+
+cmd_list() {
+  [ $# -eq 0 ] || die "usage: $SELF list"
+  local rows=() warn=() d name out org ends probs added
+  rows+=($'NAME\tCOMMAND\tCLAUDE.AI\tACCOUNT\tSIGN-IN ENDS')
+  for d in "" "$HOME"/.claude-*; do
+    if [ -n "$d" ]; then
+      [ -d "$d" ] || continue
+      name=${d#"$HOME"/.claude-}
+      if ! is_managed "$name"; then
+        warn+=("$d was not made by $SELF (no $ENV_FILE); not listed")
+        continue
+      fi
+    fi
+    if [ -n "$d" ] && has_token "$name"; then
+      # A token can't tell its account or expiry; tokens last about a year.
+      added=$(date -r "$d/$TOKEN_FILE" +%F)
+      org="setup-token (added $added)"
+      ends="about $(date -d "$added + 1 year" +%F)"
+    else
+      out=$(auth_text "$d")
+      org=$(sed -n 's/^Organization: //p' <<<"$out")
+      ends=$(sed -nE 's/^Sign-in ends: //; T; s/ \(.*\)$//; s/^between //; s/ and / to /; p' <<<"$out")
+      [ -n "$org" ] || org="(not logged in)"
+    fi
+    if [ -z "$d" ]; then
+      rows+=("(main)"$'\t'"claude"$'\t'"allowed"$'\t'"$org"$'\t'"${ends:--}")
+      continue
+    fi
+    rows+=("$name"$'\t'"claude-$name"$'\t'"$(isolation_state "$d")"$'\t'"$org"$'\t'"${ends:--}")
+    [ -x "$(launcher_of "$name")" ] || warn+=("claude-$name launcher is missing; fix with: $SELF edit $name")
+    probs=$(link_problems "$d")
+    [ -z "$probs" ] || warn+=("$name: not shared with ~/.claude: $probs (see: $SELF edit $name --relink)")
+  done
+  for f in "$BIN_DIR"/claude-*; do
+    [ -e "$f" ] || continue
+    grep -q "Generated by $SELF" "$f" 2>/dev/null || continue
+    name=${f##*/claude-}
+    is_managed "$name" || warn+=("$f has no instance folder; remove it or run: $SELF create $name")
+  done
+  printf '%s\n' "${rows[@]}" | column -t -s $'\t'
+  if [ ${#warn[@]} -gt 0 ]; then
+    say ""
+    printf 'warning: %s\n' "${warn[@]}"
+  fi
+}
+
+cmd_create() {
+  local name="" iso=on token=0 verify=1
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --allow-claudeai) iso=off ;;
+      --token) token=1 ;;
+      --no-verify) verify=0 ;;
+      -*) die "unknown option $1" ;;
+      *) [ -z "$name" ] || die "give one name"; name=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: $SELF create NAME [--token [--no-verify]] [--allow-claudeai]"
+  check_name "$name"
+  local dir launcher other
+  dir=$(dir_of "$name"); launcher=$(launcher_of "$name")
+  [ ! -e "$dir" ] || die "$dir already exists"
+  [ ! -e "$launcher" ] || die "$launcher already exists"
+  other=$(type -P "claude-$name" || true)
+  [ -z "$other" ] || die "a command claude-$name already exists ($other)"
+
+  mkdir -m 700 "$dir"
+  CLEANUP_DIR=$dir CLEANUP_LAUNCHER=$launcher
+  write_env_header "$dir"
+  link_shared "$dir"
+  seed_config "$dir"
+  set_isolation "$dir" "$iso"
+  write_launcher "$name"
+  if [ "$token" -eq 1 ]; then set_token "$name" "$verify"; fi
+  CLEANUP_DIR="" CLEANUP_LAUNCHER=""
+
+  say "Created instance '$name':"
+  say "  config folder  ~/.claude-$name (history, memory and settings shared with ~/.claude)"
+  say "  command        claude-$name"
+  if [ "$iso" = on ]; then
+    say "  claude.ai      isolated: no connectors, artifacts, synced skills/plugins, cloud tasks,"
+    say "                 design sync, Chrome or Remote Control; only MCP servers you add load"
+  else
+    say "  claude.ai      allowed: connectors, artifacts and synced skills/plugins load as in main"
+  fi
+  if [ "$token" -eq 1 ]; then
+    say "  account        setup-token token, stored in ~/.claude-$name/$TOKEN_FILE"
+    say ""
+    say "Ready: claude-$name"
+  else
+    say ""
+    say "Next, give it an account, either one:"
+    say "  $SELF edit $name --token     (paste a token from claude setup-token)"
+    say "  claude-$name auth login"
+  fi
+}
+
+cmd_edit() {
+  [ $# -ge 1 ] || die "usage: $SELF edit NAME [--token [--no-verify] | --no-token] [--isolate on|off] [--rename NEW] [--relink]"
+  local name=$1 iso="" newname="" acted=0 token="" verify=1
+  shift
+  need_managed "$name"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --isolate)
+        [ $# -ge 2 ] || die "--isolate needs on or off"
+        case $2 in on|off) iso=$2 ;; *) die "--isolate needs on or off" ;; esac
+        shift ;;
+      --rename)
+        [ $# -ge 2 ] || die "--rename needs a new name"
+        newname=$2; check_name "$newname"
+        shift ;;
+      --relink) ;;
+      --token) [ "$token" != remove ] || die "--token and --no-token together"; token=set ;;
+      --no-token) [ "$token" != set ] || die "--token and --no-token together"; token=remove ;;
+      --no-verify) verify=0 ;;
+      *) die "unknown option $1" ;;
+    esac
+    acted=1
+    shift
+  done
+
+  local dir; dir=$(dir_of "$name")
+  if [ -n "$newname" ] && [ "$newname" != "$name" ]; then
+    local newdir other
+    newdir=$(dir_of "$newname")
+    [ ! -e "$newdir" ] || die "$newdir already exists"
+    [ ! -e "$(launcher_of "$newname")" ] || die "$(launcher_of "$newname") already exists"
+    other=$(type -P "claude-$newname" || true)
+    [ -z "$other" ] || die "a command claude-$newname already exists ($other)"
+    need_unused "$name"
+    mv "$dir" "$newdir"
+    rm -f -- "${BIN_DIR:?}/claude-${name:?}"
+    say "Renamed '$name' to '$newname': the command is now claude-$newname."
+    name=$newname; dir=$newdir
+  fi
+  if [ -n "$iso" ]; then
+    set_isolation "$dir" "$iso"
+    if [ "$iso" = on ]; then say "'$name' is isolated from claude.ai."
+    else say "'$name' may use claude.ai connectors, artifacts and synced skills/plugins."; fi
+    local pids; pids=$(pids_using "$dir")
+    [ -z "$pids" ] || say "Sessions already running (PID $pids) keep the old setting until restarted."
+  fi
+  link_shared "$dir"
+  write_launcher "$name"
+  if [ "$token" = set ]; then
+    set_token "$name" "$verify"
+    say "'$name' now uses the token. Sessions already running keep their old account until restarted."
+  elif [ "$token" = remove ]; then
+    rm -f -- "${dir:?}/${TOKEN_FILE:?}"
+    if is_logged_in "$dir"; then say "Token removed; '$name' uses its stored login again."
+    else say "Token removed; '$name' has no account now (claude-$name auth login, or edit --token)."; fi
+  fi
+  if [ "$acted" -eq 0 ]; then
+    "${VISUAL:-${EDITOR:-nano}}" "$dir/$ENV_FILE"
+  else
+    say "Launcher and shared links checked."
+  fi
+}
+
+cmd_delete() {
+  local name="" yes=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -y|--yes) yes=1 ;;
+      -*) die "unknown option $1" ;;
+      *) [ -z "$name" ] || die "give one name"; name=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: $SELF delete NAME [-y]"
+  need_managed "$name"
+  need_unused "$name"
+  local dir; dir=$(dir_of "$name")
+  if [ "$yes" -ne 1 ]; then
+    [ -t 0 ] || die "not deleting without confirmation; pass -y"
+    say "This logs out and removes ~/.claude-$name (with any stored token) and the"
+    say "claude-$name command."
+    say "Conversation history in ~/.claude is kept."
+    local ans
+    read -r -p "Type the name to confirm: " ans
+    [ "$ans" = "$name" ] || die "not deleted"
+  fi
+  if is_logged_in "$dir"; then
+    env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$dir" "$CLAUDE_BIN" auth logout >/dev/null 2>&1 ||
+      say "warning: logout failed; deleting the stored login anyway"
+  fi
+  local had_token=0
+  if has_token "$name"; then had_token=1; fi
+  remove_dir "$dir"
+  rm -f -- "${BIN_DIR:?}/claude-${name:?}"
+  say "Deleted instance '$name'."
+  if [ "$had_token" -eq 1 ]; then
+    say "Its token is gone from this machine, but the token itself stays valid until it expires."
+  fi
+  say "Shells opened earlier may still have claude-$name cached; run: hash -r"
+}
+
+# If create stops partway, remove what it made.
+CLEANUP_DIR="" CLEANUP_LAUNCHER=""
+cleanup_failed_create() {
+  [ -n "$CLEANUP_DIR" ] || return 0
+  printf 'claude-instance: create failed; removing the partial instance\n' >&2
+  remove_dir "$CLEANUP_DIR" || true
+  rm -f -- "${CLEANUP_LAUNCHER:?}" "${CLEANUP_LAUNCHER:?}.tmp"
+}
+trap cleanup_failed_create EXIT
+
+[ -x "$CLAUDE_BIN" ] || die "Claude Code not found at $CLAUDE_BIN"
+case ${1-} in
+  list|ls) shift; cmd_list "$@" ;;
+  create|new|add) shift; cmd_create "$@" ;;
+  edit) shift; cmd_edit "$@" ;;
+  delete|rm|remove) shift; cmd_delete "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
