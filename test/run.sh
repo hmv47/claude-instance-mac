@@ -6,7 +6,7 @@ emulate -R zsh
 setopt no_unset typeset_silent
 CI=${0:A:h:h}/claude-instance
 T=$(mktemp -d "${TMPDIR:-/tmp}/ci-test.XXXXXX"); T=${T:A}
-export HOME="$T/home folder" PATH="$T/home folder/.local/bin:$PATH"
+export HOME="$T/home folder" PATH="$T/home folder/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 unset CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN
 mkdir -p $HOME/.local/bin $HOME/.claude/skills/{mine,synced}
 trap 'rm -rf -- "$T"' EXIT
@@ -72,7 +72,7 @@ touch "$T/login-.claude-h4"; print '{}' > $HOME/.claude-h4/.credentials.json; ru
 FAKE_SLEEP=20 claude-h2 >/dev/null & pid=$!; sleep 1
 run delete h2 -y; has "delete: refused while in use, with the right PID" "$out" "in use (PID $pid"
 run edit h2 --rename h5; has "rename: refused while in use" "$out" "in use"
-kill $pid; pkill -P $pid; wait $pid 2>/dev/null; sleep 1
+pkill -P $pid; kill $pid 2>/dev/null; wait $pid 2>/dev/null; sleep 1
 run delete h2; has "delete: needs -y without a terminal" "$out" "pass -y"
 print keep > $HOME/.claude/projects/keep; touch "$T/login-.claude-h2"
 run delete h2 -y; is "delete: exit code" $rc 0; [ ! -e $D ] && [ ! -e "$T/login-.claude-h2" ] && [ ! -e $HOME/.local/bin/claude-h2 ] && ok "delete: folder, login and command gone" || no "delete: folder, login and command gone" "$out"

@@ -169,6 +169,6 @@ Not covered:
 ## Tests
 
 `test/run.sh` runs in a temporary home folder with a stand-in for Claude Code,
-so it doesn't touch your own setup. GitHub Actions runs it on macOS 14, 15 and
-26, and also with the real Claude Code, not logged in. Logging in, the Keychain
+so it doesn't touch your own setup. GitHub Actions runs it on macOS 15 (Intel
+and Apple silicon) and 26, and also with the real Claude Code, not logged in. Logging in, the Keychain
 and real tokens aren't covered by the tests.
