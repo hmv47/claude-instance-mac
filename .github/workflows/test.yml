@@ -1,0 +1,17 @@
+name: test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sw_vers; /bin/zsh --version; man rm | col -b | grep -A1 -E '^ +-x' || true
+      - run: curl -fsSL https://claude.ai/install.sh | bash
+      - run: REAL_CLAUDE="$HOME/.local/bin/claude" test/run.sh
